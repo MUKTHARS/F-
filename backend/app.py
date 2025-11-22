@@ -1,0 +1,441 @@
+from flask import Flask, request, jsonify, session
+from flask_login import LoginManager, current_user, login_required
+from flask_cors import CORS
+from db_models import db, User, SearchHistory, create_tables, insert_sample
+from auth_config import Config
+from auth_routes import auth_bp, init_oauth
+import pandas as pd
+from scrapers.amazon_scraper import scrape_amazon
+from scrapers.flipkart_scraper import scrape_flipkart
+from scrapers.ebay_scraper import scrape_ebay
+from scrapers.snapdeal_scraper import scrape_snapdeal
+import time, random
+from datetime import datetime
+import os
+import tempfile
+
+app = Flask(__name__)
+app.config.from_object(Config)
+
+# Enable CORS for React frontend
+CORS(app, supports_credentials=True, origins=["http://localhost:3000"])
+
+# Initialize extensions
+db.init_app(app)
+login_manager = LoginManager()
+login_manager.init_app(app)
+login_manager.login_view = 'auth.login'
+login_manager.login_message = 'Please log in to access this page.'
+
+# Initialize OAuth
+init_oauth(app)
+
+# Register blueprints
+app.register_blueprint(auth_bp, url_prefix='/auth')
+
+SCRAPERS = {
+    "amazon": scrape_amazon,
+    "flipkart": scrape_flipkart,
+    "ebay": scrape_ebay,
+    "snapdeal": scrape_snapdeal
+}
+
+@login_manager.user_loader
+def load_user(user_id):
+    return User.query.get(user_id)
+
+@app.route("/api/user")
+@login_required
+def get_user():
+    return jsonify({
+        'id': current_user.id,
+        'name': current_user.name,
+        'email': current_user.email
+    })
+
+@app.route("/api/scrape", methods=["POST"])
+@login_required
+def scrape_products():
+    results = []
+    error = None
+
+    try:
+        # Check if it's a file upload (bulk upload)
+        if 'file' in request.files:
+            file = request.files['file']
+            if file.filename == '':
+                return jsonify({"error": "No file selected"}), 400
+            
+            # Validate file type
+            allowed_extensions = ['.csv', '.xlsx', '.xls']
+            file_ext = os.path.splitext(file.filename)[1].lower()
+            if file_ext not in allowed_extensions:
+                return jsonify({"error": "Invalid file type. Please upload CSV or Excel file."}), 400
+            
+            # Save file temporarily
+            with tempfile.NamedTemporaryFile(delete=False, suffix=file_ext) as temp_file:
+                file.save(temp_file.name)
+                
+                # Read the file
+                try:
+                    if file_ext == '.csv':
+                        df = pd.read_csv(temp_file.name)
+                    else:
+                        df = pd.read_excel(temp_file.name)
+                except Exception as e:
+                    return jsonify({"error": f"Error reading file: {str(e)}"}), 400
+                
+                # Clean up temporary file
+                os.unlink(temp_file.name)
+            
+            # Save bulk search history
+            bulk_search = SearchHistory(
+                user_id=current_user.id,
+                brand="Bulk Upload",
+                product=f"{len(df)} products",
+                search_type='bulk'
+            )
+            db.session.add(bulk_search)
+            db.session.commit()
+
+            # Process each row in the file
+            for _, row in df.iterrows():
+                brand = str(row.get("Brand", "")).strip()
+                product = str(row.get("Product", "")).strip()
+                site = str(row.get("Website Name", "")).lower().strip()
+                oem = str(row.get("OEM Number", "")).strip()
+                asin = str(row.get("ASIN Number", "")).strip()
+
+                # Skip rows missing required fields
+                if not brand or not product:
+                    continue
+
+                sites_to_scrape = SCRAPERS.keys() if not site else [site]
+
+                for site_name in sites_to_scrape:
+                    if site_name not in SCRAPERS:
+                        continue
+                    scraper = SCRAPERS[site_name]
+
+                    try:
+                        # Call the scraper with appropriate parameters
+                        if site_name == "amazon":
+                            data = scraper(brand, product)
+                        else:
+                            data = scraper(brand, product, oem, asin)
+
+                        if "error" not in data and "data" in data:
+                            for d in data["data"]:
+                                d["WEBSITE"] = site_name.capitalize()
+                                results.append(d)
+                        else:
+                            error = data.get("error", "Unknown error occurred")
+
+                        # Add delay for Amazon to avoid blocking
+                        if site_name == "amazon":
+                            wait = random.uniform(10, 25)
+                            time.sleep(wait)
+                            
+                    except Exception as e:
+                        print(f"Error scraping {site_name} for {brand} {product}: {str(e)}")
+                        continue
+        
+        else:
+            # Handle manual input (JSON data)
+            data = request.get_json()
+            if not data:
+                return jsonify({"error": "No data provided"}), 400
+            
+            brand = data.get("brand", "").strip()
+            product = data.get("product", "").strip()
+            website = data.get("website", "").lower().strip()
+            oem_number = data.get("oem_number", "").strip()
+            asin_number = data.get("asin_number", "").strip()
+
+            # Save search history for manual searches
+            if brand and product:
+                search = SearchHistory(
+                    user_id=current_user.id,
+                    brand=brand,
+                    product=product,
+                    oem_number=oem_number or None,
+                    asin_number=asin_number or None,
+                    website=website or None,
+                    search_type='manual'
+                )
+                db.session.add(search)
+                db.session.commit()
+
+            # Require brand and product for manual entry
+            if not brand or not product:
+                error = "Both Brand and Product fields are required."
+            else:
+                sites_to_scrape = SCRAPERS.keys() if not website else [website]
+
+                for site in sites_to_scrape:
+                    if site not in SCRAPERS:
+                        continue
+                    scraper = SCRAPERS[site]
+                    try:
+                        data = scraper(brand, product, oem_number, asin_number)
+
+                        if "error" in data:
+                            error = data["error"]
+                        elif "data" in data:
+                            for d in data["data"]:
+                                d["WEBSITE"] = site.capitalize()
+                                results.append(d)
+                    except Exception as e:
+                        print(f"Error scraping {site}: {str(e)}")
+                        continue
+
+        # If nothing scraped and no explicit error
+        if not results and not error:
+            error = "No results found. Please check your input or try again later."
+
+    except Exception as e:
+        error = f"Error: {str(e)}"
+
+    if error:
+        return jsonify({"error": error}), 400
+    
+    return jsonify({"data": results})
+
+@app.route('/api/profile')
+@login_required
+def get_profile():
+    search_history = SearchHistory.query.filter_by(user_id=current_user.id)\
+        .order_by(SearchHistory.created_at.desc())\
+        .limit(20)\
+        .all()
+    
+    history_data = []
+    for search in search_history:
+        history_data.append({
+            'id': search.id,
+            'brand': search.brand,
+            'product': search.product,
+            'oem_number': search.oem_number,
+            'asin_number': search.asin_number,
+            'website': search.website,
+            'search_type': search.search_type,
+            'created_at': search.created_at.isoformat()
+        })
+    
+    return jsonify({
+        'user': {
+            'name': current_user.name,
+            'email': current_user.email,
+            'created_at': current_user.created_at.isoformat()
+        },
+        'search_history': history_data
+    })
+
+@app.route('/api/delete-search/<search_id>', methods=['DELETE'])
+@login_required
+def delete_search(search_id):
+    search = SearchHistory.query.filter_by(id=search_id, user_id=current_user.id).first()
+    if search:
+        db.session.delete(search)
+        db.session.commit()
+        return jsonify({"message": "Search history deleted successfully"})
+    return jsonify({"error": "Search history not found"}), 404
+
+@app.route("/api/health")
+def health_check():
+    return jsonify({"status": "healthy", "message": "Backend is running"})
+
+if __name__ == "__main__":
+    # Create tables automatically
+    create_tables(app)
+    insert_sample(app) 
+    app.run(debug=True, port=5000)
+
+# from flask import Flask, render_template, request, redirect, url_for, session
+# from flask_login import LoginManager, current_user, login_required
+# from db_models import db, User, SearchHistory, create_tables, insert_sample
+# from auth_config import Config
+# from auth_routes import auth_bp, init_oauth
+# import pandas as pd
+# from scrapers.amazon_scraper import scrape_amazon
+# from scrapers.flipkart_scraper import scrape_flipkart
+# from scrapers.ebay_scraper import scrape_ebay
+# from scrapers.snapdeal_scraper import scrape_snapdeal
+# import time, random
+# from datetime import datetime
+
+# app = Flask(__name__)
+# app.config.from_object(Config)
+
+# # Initialize extensions
+# db.init_app(app)
+# login_manager = LoginManager()
+# login_manager.init_app(app)
+# login_manager.login_view = 'auth.login'
+# login_manager.login_message = 'Please log in to access this page.'
+
+# # Initialize OAuth
+# init_oauth(app)
+
+# # Register blueprints
+# app.register_blueprint(auth_bp, url_prefix='/auth')
+
+# SCRAPERS = {
+#     "amazon": scrape_amazon,
+#     "flipkart": scrape_flipkart,
+#     "ebay": scrape_ebay,
+#     "snapdeal": scrape_snapdeal
+# }
+
+# @login_manager.user_loader
+# def load_user(user_id):
+#     return User.query.get(user_id)
+
+# @app.route("/", methods=["GET", "POST"])
+# @login_required
+# def index():
+#     results = []
+#     error = None
+#     form_data = {}  # Initialize form data
+
+#     if request.method == "POST":
+#         try:
+#             # Store form data in session to preserve it
+#             session['form_data'] = {
+#                 'brand': request.form.get("brand", "").strip(),
+#                 'product': request.form.get("product", "").strip(),
+#                 'website': request.form.get("website", "").lower().strip(),
+#                 'oem_number': request.form.get("oem_number", "").strip(),
+#                 'asin_number': request.form.get("asin_number", "").strip()
+#             }
+            
+#             brand = session['form_data']['brand']
+#             product = session['form_data']['product']
+#             website = session['form_data']['website']
+#             oem_number = session['form_data']['oem_number']
+#             asin_number = session['form_data']['asin_number']
+#             file = request.files.get("file")
+
+#             # Save search history for manual searches
+#             if brand and product and not file:
+#                 search = SearchHistory(
+#                     user_id=current_user.id,
+#                     brand=brand,
+#                     product=product,
+#                     oem_number=oem_number or None,
+#                     asin_number=asin_number or None,
+#                     website=website or None,
+#                     search_type='manual'
+#                 )
+#                 db.session.add(search)
+#                 db.session.commit()
+
+#             # --- Bulk Upload ---
+#             if file and file.filename:
+#                 # Clear form data for bulk uploads since we're not using manual form
+#                 session.pop('form_data', None)
+                
+#                 df = pd.read_excel(file) if file.filename.endswith(".xlsx") else pd.read_csv(file)
+
+#                 # Save bulk search history
+#                 bulk_search = SearchHistory(
+#                     user_id=current_user.id,
+#                     brand="Bulk Upload",
+#                     product=f"{len(df)} products",
+#                     search_type='bulk'
+#                 )
+#                 db.session.add(bulk_search)
+#                 db.session.commit()
+
+#                 for _, row in df.iterrows():
+#                     brand = str(row.get("Brand", "")).strip()
+#                     product = str(row.get("Product", "")).strip()
+#                     site = str(row.get("Website Name", "")).lower().strip()
+#                     oem = str(row.get("OEM Number", "")).strip()
+#                     asin = str(row.get("ASIN Number", "")).strip()
+
+#                     # Skip rows missing required fields
+#                     if not brand or not product:
+#                         continue
+
+#                     sites_to_scrape = SCRAPERS.keys() if not site else [site]
+
+#                     for site_name in sites_to_scrape:
+#                         if site_name not in SCRAPERS:
+#                             continue
+#                         scraper = SCRAPERS[site_name]
+
+#                         if site_name == "amazon":
+#                             data = scraper(brand,product)
+#                         else:
+#                             data = scraper(brand, product, oem, asin)
+
+#                         if "error" not in data:
+#                             for d in data["data"]:
+#                                 d["WEBSITE"] = site_name.capitalize()
+#                                 results.append(d)
+#                         else:
+#                             error = data["error"]
+
+#                         if site_name == "amazon":
+#                             wait = random.uniform(10, 25)
+#                             time.sleep(wait)
+
+#             # --- Manual Input ---
+#             else:
+#                 # Require brand and product for manual entry
+#                 if not brand or not product:
+#                     error = "Both Brand and Product fields are required."
+#                 else:
+#                     sites_to_scrape = SCRAPERS.keys() if not website else [website]
+
+#                     for site in sites_to_scrape:
+#                         if site not in SCRAPERS:
+#                             continue
+#                         scraper = SCRAPERS[site]
+#                         data = scraper(brand, product, oem_number, asin_number)
+
+#                         if "error" in data:
+#                             error = data["error"]
+#                         else:
+#                             for d in data["data"]:
+#                                 d["WEBSITE"] = site.capitalize()
+#                                 results.append(d)
+
+#             # --- If nothing scraped and no explicit error ---
+#             if not results and not error:
+#                 error = "No results found. Please check your input or try again later."
+
+#         except Exception as e:
+#             error = f"Error: {str(e)}"
+#     else:
+#         # GET request - load form data from session if available
+#         form_data = session.get('form_data', {})
+#         # Clear form data after displaying it once to avoid persistence on page refresh
+#         session.pop('form_data', None)
+
+#     return render_template("index.html", results=results, error=error, form_data=form_data)
+
+# @app.route('/profile')
+# @login_required
+# def profile():
+#     search_history = SearchHistory.query.filter_by(user_id=current_user.id)\
+#         .order_by(SearchHistory.created_at.desc())\
+#         .limit(20)\
+#         .all()
+#     return render_template('profile.html', search_history=search_history)
+
+# @app.route('/delete-search/<search_id>', methods=['POST'])
+# @login_required
+# def delete_search(search_id):
+#     search = SearchHistory.query.filter_by(id=search_id, user_id=current_user.id).first()
+#     if search:
+#         db.session.delete(search)
+#         db.session.commit()
+#     return redirect(url_for('profile'))
+
+# if __name__ == "__main__":
+#     # Create tables automatically
+#     create_tables(app)
+#     insert_sample(app) 
+#     app.run(debug=True)
